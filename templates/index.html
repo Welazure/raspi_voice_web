@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Full-Duplex Robot Voice</title>
+    <style>
+        body { font-family: sans-serif; text-align: center; margin-top: 50px; background-color: #f4f4f9; }
+        button { padding: 25px 50px; font-size: 24px; cursor: pointer; border-radius: 50px; background: #007bff; color: white; border: none; transition: 0.3s; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        button.recording { background: #dc3545; box-shadow: 0 4px 15px rgba(220, 53, 69, 0.5); }
+        #status { margin-top: 20px; font-weight: bold; color: #555; }
+        #transcript { margin-top: 30px; font-size: 18px; max-width: 600px; margin-left: auto; margin-right: auto; text-align: left; background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 4px rgba(0,0,0,0.05);}
+        .user-text { color: #007bff; font-weight: bold; }
+        .bot-text { color: #28a745; }
+    </style>
+</head>
+<body>
+    <h1>Talk to the Robot</h1>
+    <button id="recordBtn">Hold to Talk</button>
+    <div id="status">Ready.</div>
+    <div id="transcript"></div>
+
+    <script>
+        let mediaRecorder;
+        let audioChunks = [];
+        let currentTaskId = null;
+        let eventSource = null;
+        
+        // Audio Queue System
+        let audioQueue = [];
+        let isPlaying = false;
+        let currentAudio = new Audio();
+
+        const recordBtn = document.getElementById('recordBtn');
+        const status = document.getElementById('status');
+        const transcriptDiv = document.getElementById('transcript');
+
+        // Play the next sentence in the queue
+        currentAudio.onended = () => {
+            isPlaying = false;
+            playNextAudio();
+        };
+
+        function playNextAudio() {
+            if (audioQueue.length > 0 && !isPlaying) {
+                isPlaying = true;
+                const audioSrc = audioQueue.shift();
+                currentAudio.src = audioSrc;
+                currentAudio.play();
+            }
+        }
+
+        navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
+            mediaRecorder = new MediaRecorder(stream);
+            
+            mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
+            
+            mediaRecorder.onstop = async () => {
+                status.innerText = "Transcribing...";
+                const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                const formData = new FormData();
+                formData.append('audio', audioBlob);
+
+                // 1. Send audio to get transcribed
+                const res = await fetch('/transcribe', { method: 'POST', body: formData });
+                const data = await res.json();
+                
+                currentTaskId = data.task_id;
+                transcriptDiv.innerHTML += `<p class="user-text">You: ${data.text}</p><p class="bot-text" id="bot-${currentTaskId}">Robot: </p>`;
+                status.innerText = "Robot is thinking...";
+
+                // 2. Open Stream for LLM + TTS chunks
+                eventSource = new EventSource(`/stream?text=${encodeURIComponent(data.text)}&task_id=${currentTaskId}`);
+                
+                eventSource.onmessage = function(event) {
+                    const responseData = JSON.parse(event.data);
+                    
+                    // Add text to screen
+                    document.getElementById(`bot-${currentTaskId}`).innerText += responseData.text + " ";
+                    status.innerText = "Robot is speaking...";
+                    
+                    // Convert Base64 back to Audio File and Queue it
+                    const audioBlob = base64ToBlob(responseData.audio, 'audio/wav');
+                    const audioUrl = URL.createObjectURL(audioBlob);
+                    audioQueue.push(audioUrl);
+                    playNextAudio();
+                };
+
+                eventSource.onerror = function() {
+                    eventSource.close();
+                    status.innerText = "Ready.";
+                };
+            };
+        });
+
+        // Helper to convert base64 to blob
+        function base64ToBlob(base64, type) {
+            const binaryString = window.atob(base64);
+            const bytes = new Uint8Array(binaryString.length);
+            for (let i = 0; i < binaryString.length; i++) {
+                bytes[i] = binaryString.charCodeAt(i);
+            }
+            return new Blob([bytes], { type: type });
+        }
+
+        recordBtn.onmousedown = () => {
+            // BARGE-IN: If the robot is talking/thinking, stop it immediately!
+            if (currentTaskId) {
+                fetch(`/interrupt/${currentTaskId}`, { method: 'POST' });
+                if (eventSource) eventSource.close();
+            }
+            
+            // Clear the audio queue and stop current playback
+            audioQueue = [];
+            currentAudio.pause();
+            isPlaying = false;
+
+            audioChunks = [];
+            mediaRecorder.start();
+            recordBtn.classList.add('recording');
+            recordBtn.innerText = "Listening...";
+            status.innerText = "Recording...";
+        };
+
+        recordBtn.onmouseup = () => {
+            mediaRecorder.stop();
+            recordBtn.classList.remove('recording');
+            recordBtn.innerText = "Hold to Talk";
+        };
+    </script>
+</body>
+</html>

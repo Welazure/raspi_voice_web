@@ -1,0 +1,9 @@
+venv/
+certs/
+whisper.cpp/
+llama.cpp/
+piper-tts/
+input.wav
+input.webm
+flask.log
+llama.log
