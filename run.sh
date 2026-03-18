@@ -9,7 +9,7 @@ BASE_DIR="$PWD"
 
 # 1. Start the Llama Server in the background (&)
 echo " Starting Llama Server (Qwen 0.5B)..."
-"$BASE_DIR/llama.cpp/llama-server" \
+"$BASE_DIR/llama.cpp/build/bin/llama-server" \
     -m "$BASE_DIR/llama.cpp/models/qwen2.5-0.5b-instruct-q8_0.gguf" \
     -c 1024 \
     -t 4 \

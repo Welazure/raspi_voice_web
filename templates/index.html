@@ -1,12 +1,14 @@
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Full-Duplex Robot Voice</title>
+    <title>Hands-Free Robot Voice</title>
     <style>
         body { font-family: sans-serif; text-align: center; margin-top: 50px; background-color: #f4f4f9; }
         button { padding: 25px 50px; font-size: 24px; cursor: pointer; border-radius: 50px; background: #007bff; color: white; border: none; transition: 0.3s; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
-        button.recording { background: #dc3545; box-shadow: 0 4px 15px rgba(220, 53, 69, 0.5); }
-        #status { margin-top: 20px; font-weight: bold; color: #555; }
+        button.active { background: #28a745; box-shadow: 0 4px 15px rgba(40, 167, 69, 0.5); }
+        #status { margin-top: 20px; font-weight: bold; color: #555; font-size: 1.2em; }
+        #volumeMeter { width: 300px; height: 20px; background: #ddd; margin: 20px auto; border-radius: 10px; overflow: hidden; }
+        #volumeLevel { width: 0%; height: 100%; background: #007bff; transition: width 0.1s; }
         #transcript { margin-top: 30px; font-size: 18px; max-width: 600px; margin-left: auto; margin-right: auto; text-align: left; background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 4px rgba(0,0,0,0.05);}
         .user-text { color: #007bff; font-weight: bold; }
         .bot-text { color: #28a745; }
@@ -14,26 +16,34 @@
 </head>
 <body>
     <h1>Talk to the Robot</h1>
-    <button id="recordBtn">Hold to Talk</button>
-    <div id="status">Ready.</div>
+    <button id="startBtn">Start Hands-Free Mode</button>
+    <div id="status">Waiting to start...</div>
+    
+    <div id="volumeMeter"><div id="volumeLevel"></div></div>
+    
     <div id="transcript"></div>
 
     <script>
+        const startBtn = document.getElementById('startBtn');
+        const status = document.getElementById('status');
+        const transcriptDiv = document.getElementById('transcript');
+        const volumeLevelDiv = document.getElementById('volumeLevel');
+
         let mediaRecorder;
         let audioChunks = [];
         let currentTaskId = null;
         let eventSource = null;
         
-        // Audio Queue System
         let audioQueue = [];
         let isPlaying = false;
         let currentAudio = new Audio();
 
-        const recordBtn = document.getElementById('recordBtn');
-        const status = document.getElementById('status');
-        const transcriptDiv = document.getElementById('transcript');
+        // VAD (Voice Activity Detection) variables
+        let isRecording = false;
+        let silenceTimer = null;
+        const VOLUME_THRESHOLD = 15; // Out of 255. Increase if it triggers on background noise.
+        const SILENCE_DURATION = 1500; // 1.5 seconds of silence means you stopped talking.
 
-        // Play the next sentence in the queue
         currentAudio.onended = () => {
             isPlaying = false;
             playNextAudio();
@@ -42,54 +52,123 @@
         function playNextAudio() {
             if (audioQueue.length > 0 && !isPlaying) {
                 isPlaying = true;
-                const audioSrc = audioQueue.shift();
-                currentAudio.src = audioSrc;
+                currentAudio.src = audioQueue.shift();
                 currentAudio.play();
             }
         }
 
-        navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
-            mediaRecorder = new MediaRecorder(stream);
+        async function startListening() {
+            startBtn.style.display = 'none'; // Hide button after initial click
+            status.innerText = "Listening for your voice...";
+
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
             
+            // Setup MediaRecorder
+            mediaRecorder = new MediaRecorder(stream);
             mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
             
             mediaRecorder.onstop = async () => {
                 status.innerText = "Transcribing...";
                 const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+                audioChunks = []; // Clear for next time
+                
                 const formData = new FormData();
                 formData.append('audio', audioBlob);
 
-                // 1. Send audio to get transcribed
-                const res = await fetch('/transcribe', { method: 'POST', body: formData });
-                const data = await res.json();
-                
-                currentTaskId = data.task_id;
-                transcriptDiv.innerHTML += `<p class="user-text">You: ${data.text}</p><p class="bot-text" id="bot-${currentTaskId}">Robot: </p>`;
-                status.innerText = "Robot is thinking...";
-
-                // 2. Open Stream for LLM + TTS chunks
-                eventSource = new EventSource(`/stream?text=${encodeURIComponent(data.text)}&task_id=${currentTaskId}`);
-                
-                eventSource.onmessage = function(event) {
-                    const responseData = JSON.parse(event.data);
+                try {
+                    const res = await fetch('/transcribe', { method: 'POST', body: formData });
+                    const data = await res.json();
                     
-                    // Add text to screen
-                    document.getElementById(`bot-${currentTaskId}`).innerText += responseData.text + " ";
-                    status.innerText = "Robot is speaking...";
-                    
-                    // Convert Base64 back to Audio File and Queue it
-                    const audioBlob = base64ToBlob(responseData.audio, 'audio/wav');
-                    const audioUrl = URL.createObjectURL(audioBlob);
-                    audioQueue.push(audioUrl);
-                    playNextAudio();
-                };
+                    if (data.text.trim().length > 0) {
+                        currentTaskId = data.task_id;
+                        transcriptDiv.innerHTML += `<p class="user-text">You: ${data.text}</p><p class="bot-text" id="bot-${currentTaskId}">Robot: </p>`;
+                        status.innerText = "Robot is thinking...";
 
-                eventSource.onerror = function() {
-                    eventSource.close();
-                    status.innerText = "Ready.";
-                };
+                        eventSource = new EventSource(`/stream?text=${encodeURIComponent(data.text)}&task_id=${currentTaskId}`);
+                        
+                        eventSource.onmessage = function(event) {
+                            const responseData = JSON.parse(event.data);
+                            document.getElementById(`bot-${currentTaskId}`).innerText += responseData.text + " ";
+                            status.innerText = "Robot is speaking... (Interrupt by talking!)";
+                            
+                            const audioBlob = base64ToBlob(responseData.audio, 'audio/wav');
+                            audioQueue.push(URL.createObjectURL(audioBlob));
+                            playNextAudio();
+                        };
+
+                        eventSource.onerror = function() {
+                            eventSource.close();
+                            status.innerText = "Listening for your voice...";
+                        };
+                    } else {
+                        // Whisper returned empty text (it was just a cough or noise)
+                        status.innerText = "Listening for your voice...";
+                    }
+                } catch (e) {
+                    console.error(e);
+                    status.innerText = "Listening for your voice...";
+                }
             };
-        });
+
+            // Setup Web Audio API for Volume Analysis
+            const audioContext = new AudioContext();
+            const source = audioContext.createMediaStreamSource(stream);
+            const analyser = audioContext.createAnalyser();
+            analyser.fftSize = 512;
+            source.connect(analyser);
+            const dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+            function checkVolume() {
+                analyser.getByteFrequencyData(dataArray);
+                
+                // Calculate average volume
+                let sum = 0;
+                for(let i = 0; i < dataArray.length; i++) { sum += dataArray[i]; }
+                let averageVolume = sum / dataArray.length;
+                
+                // Update visual meter
+                volumeLevelDiv.style.width = (averageVolume / 255 * 100) + '%';
+
+                // We only want to trigger recording if the robot IS NOT currently speaking
+                if (!isPlaying) {
+                    if (averageVolume > VOLUME_THRESHOLD) {
+                        if (!isRecording) {
+                            // WE DETECTED SPEECH! START RECORDING!
+                            isRecording = true;
+                            mediaRecorder.start();
+                            status.innerText = "Recording...";
+                            status.style.color = "#dc3545";
+                        }
+                        // Reset the silence timer because we are actively talking
+                        clearTimeout(silenceTimer);
+                        silenceTimer = null;
+                    } else {
+                        if (isRecording && silenceTimer === null) {
+                            // WE DETECTED SILENCE! Start the 1.5 second countdown
+                            silenceTimer = setTimeout(() => {
+                                isRecording = false;
+                                mediaRecorder.stop(); // This triggers the upload to the Pi
+                                status.style.color = "#555";
+                            }, SILENCE_DURATION);
+                        }
+                    }
+                } else if (averageVolume > VOLUME_THRESHOLD + 20) {
+                     // BARGE-IN FEATURE: If robot is playing, and user yells loudly, interrupt!
+                     if (currentTaskId) {
+                        fetch(`/interrupt/${currentTaskId}`, { method: 'POST' });
+                        if (eventSource) eventSource.close();
+                     }
+                     audioQueue = [];
+                     currentAudio.pause();
+                     isPlaying = false;
+                }
+
+                requestAnimationFrame(checkVolume);
+            }
+            
+            // Start the volume monitoring loop
+            checkVolume();
+        }
 
         // Helper to convert base64 to blob
         function base64ToBlob(base64, type) {
@@ -101,30 +180,7 @@
             return new Blob([bytes], { type: type });
         }
 
-        recordBtn.onmousedown = () => {
-            // BARGE-IN: If the robot is talking/thinking, stop it immediately!
-            if (currentTaskId) {
-                fetch(`/interrupt/${currentTaskId}`, { method: 'POST' });
-                if (eventSource) eventSource.close();
-            }
-            
-            // Clear the audio queue and stop current playback
-            audioQueue = [];
-            currentAudio.pause();
-            isPlaying = false;
-
-            audioChunks = [];
-            mediaRecorder.start();
-            recordBtn.classList.add('recording');
-            recordBtn.innerText = "Listening...";
-            status.innerText = "Recording...";
-        };
-
-        recordBtn.onmouseup = () => {
-            mediaRecorder.stop();
-            recordBtn.classList.remove('recording');
-            recordBtn.innerText = "Hold to Talk";
-        };
+        startBtn.onclick = startListening;
     </script>
 </body>
 </html>
